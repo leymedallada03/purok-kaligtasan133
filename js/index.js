@@ -2,7 +2,11 @@ const API_URL = "https://script.google.com/macros/s/AKfycbxdAGmjmDECdLxCsXCvnnnL
 
 
 // Session timeout (30 minutes = 1800000 ms)
-const SESSION_TIMEOUT = 30 * 60 * 1000;
+const SESSION_TIMEOUT = 8 * 60 * 60 * 1000;  // 8 hours
+const LOGIN_TIMEOUT = 90000; // 90 seconds timeout for login requests
+const MAX_LOGIN_RETRIES = 2;  // Maximum retry attempts
+
+
 let sessionCheckInterval = null;
 let sessionActivityInterval = null;
 
@@ -363,14 +367,9 @@ function setupUI() {
 // --------------------------
 function getDeviceInfo() {
     return {
-        userAgent: navigator.userAgent,
-        platform: navigator.platform,
-        language: navigator.language,
-        screenResolution: `${screen.width}x${screen.height}`,
-        deviceType: /Mobile|Android|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent) ? 'Mobile' : 'Desktop',
+        type: /Mobile|Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ? 'mobile' : 'desktop',
         timestamp: new Date().toISOString(),
-        browser: getBrowserName(),
-        os: getOSName()
+        browser: getBrowserName()
     };
 }
 
@@ -418,12 +417,9 @@ function checkPreviousSession() {
         const loginTimestamp = parseInt(loginTime);
         const sessionAge = currentTime - loginTimestamp;
         
-        // Check if session expired locally first
         if (sessionAge < SESSION_TIMEOUT) {
-            // Session might still be valid, check with server
             checkSessionWithServer(localStorage.getItem("username"), sessionId);
         } else {
-            // Session expired, clear storage
             console.log("Previous session expired, clearing storage...");
             clearSessionData();
         }
@@ -434,7 +430,7 @@ async function checkSessionWithServer(username, sessionId) {
     try {
         // Add timeout for session check
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 10000);
         
         const response = await fetchJSON(API_URL, {
             action: "validateSession",
@@ -442,7 +438,7 @@ async function checkSessionWithServer(username, sessionId) {
             sessionId: sessionId
         }, controller.signal);
         
-        clearTimeout(timeoutId);
+        window.clearTimeout(timeoutId);
         
         if (response.success && response.isLoggedIn) {
             // ADD: Check session age from localStorage
@@ -475,7 +471,6 @@ window.location.href = "main.html";
 // --------------------------
 // LOGIN HANDLER - UPDATED WITH TIMEOUT
 // --------------------------
-// In your index.js, update the handleLogin function
 async function handleLogin(event) {
     event.preventDefault();
     event.stopPropagation();
@@ -503,47 +498,89 @@ async function handleLogin(event) {
         loginBtn.disabled = true;
     }
 
+    let retries = 0;
+    
+    // At the top of index.js
+const LOGIN_TIMEOUT = 10000;  // 10 seconds (was 90 seconds)
+const MAX_LOGIN_RETRIES = 2;   // Maximum retry attempts
+
+// Update the attemptLogin function
+async function attemptLogin() {
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), LOGIN_TIMEOUT);
+    
     try {
         const pwHash = await sha256(password);
         const deviceInfo = getDeviceInfo();
         
-        const requestData = {
-            action: "login",
-            username: username,
-            pwHash: pwHash,
-            deviceInfo: JSON.stringify(deviceInfo)
-        };
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 30000);
+        const formData = new FormData();
+        formData.append('action', 'login');
+        formData.append('username', username);
+        formData.append('pwHash', pwHash);
+        formData.append('deviceInfo', JSON.stringify(deviceInfo));
         
-        const response = await fetchJSON(API_URL, requestData, controller.signal);
+        // Use fetch with keepalive for faster response
+        const response = await fetch(API_URL, {
+            method: 'POST',
+            body: formData,
+            signal: controller.signal,
+            keepalive: true  // Helps with faster connection
+        });
         
-        clearTimeout(timeoutId);
+        window.clearTimeout(timeoutId);
         
-        if (!response.success) {
-            if (response.code === "ALREADY_LOGGED_IN") {
-                showAlreadyLoggedInError(username, password, response);
-            } else {
-                showError("Login failed: " + response.message);
-            }
-            if (loginBtn) {
-                loginBtn.classList.remove("btn-loading");
-                loginBtn.disabled = false;
-            }
-            return;
+        const text = await response.text();
+        try {
+            return JSON.parse(text);
+        } catch (e) {
+            console.error("Failed to parse response:", text);
+            return { success: false, message: "Invalid server response" };
         }
+        
+    } catch (err) {
+        window.clearTimeout(timeoutId);
+        throw err;
+    }
+}
+    
+    async function tryLoginWithRetry() {
+        try {
+            const response = await attemptLogin();
+            
+            if (!response.success) {
+                if (response.code === "ALREADY_LOGGED_IN") {
+                    showAlreadyLoggedInError(username, password, response);
+                    return null;
+                }
+                throw new Error(response.message);
+            }
+            
+            return response;
+            
+        } catch (err) {
+            if (err.name === 'AbortError' && retries < MAX_LOGIN_RETRIES) {
+                retries++;
+                if (msg) msg.innerText = `Connection timeout, retrying (${retries}/${MAX_LOGIN_RETRIES})...`;
+                await new Promise(r => window.setTimeout(r, 2000 * retries));
+                return tryLoginWithRetry();
+            }
+            throw err;
+        }
+    }
 
+    try {
+        const response = await tryLoginWithRetry();
+        
+        if (!response) return; // Already handled (already logged in case)
+        
         console.log("Login successful!");
         
-        // ========== CHECK IF MUST CHANGE PASSWORD ==========
+        // Check if must change password
         if (response.mustChangePassword === true) {
-            console.log("User must change password - redirecting to change password page");
-            
-            // Store temporary session data
+            console.log("User must change password - redirecting");
             sessionStorage.setItem('mustChangePassword', 'true');
             sessionStorage.setItem('tempUsername', username);
-            sessionStorage.setItem('tempPwHash', pwHash);
+            sessionStorage.setItem('tempPwHash', await sha256(password));
             sessionStorage.setItem('tempSessionId', response.sessionId || '');
             
             if (msg) {
@@ -551,15 +588,14 @@ async function handleLogin(event) {
                 msg.style.color = "orange";
             }
             
-            // Redirect to change password page
             setTimeout(() => {
                 window.location.replace("change-password.html");
             }, 1000);
             return;
         }
         
-        // Normal login flow - store session and redirect
-        storeSessionData(response.user, pwHash, response.sessionId);
+        // Normal login flow
+        storeSessionData(response.user, await sha256(password), response.sessionId);
         startSessionManagement(response.user.Username, response.sessionId);
         
         if (msg) {
@@ -572,12 +608,12 @@ async function handleLogin(event) {
         }, 1000);
 
     } catch (err) {
-        console.error("FETCH ERROR:", err);
+        console.error("LOGIN ERROR:", err);
         
         if (err.name === 'AbortError') {
-            showError("Connection timeout. Please check your internet and try again.");
+            showError("Connection timeout after multiple retries. Please try again later.");
         } else {
-            showError("Connection error: " + err.message);
+            showError("Login failed: " + err.message);
         }
         
         if (loginBtn) {
@@ -1162,37 +1198,6 @@ function startSessionManagement(username, sessionId) {
 }
 
 // --------------------------
-// Store Session Data
-// --------------------------
-function storeSessionData(user, pwHash, sessionId) {
-    // Clear any existing storage
-    localStorage.clear();
-    sessionStorage.clear();
-    
-    // Store in sessionStorage
-    sessionStorage.setItem('sessionId', sessionId);
-    sessionStorage.setItem('sessionExpiry', (Date.now() + SESSION_TIMEOUT).toString());
-    sessionStorage.setItem('authenticated', 'true');
-    
-    // NORMALIZE ROLE - ensure consistent case
-    const normalizedRole = user.Role ? user.Role.trim() : 'Staff';
-    
-    // Store in localStorage
-    localStorage.setItem('loggedIn', 'true');
-    localStorage.setItem('username', user.Username);
-    localStorage.setItem('staffName', user.FullName);
-    localStorage.setItem('userRole', normalizedRole);
-    localStorage.setItem('role', normalizedRole);
-    localStorage.setItem('assignedBarangay', user.AssignedBarangay || '');
-    localStorage.setItem('pwHash', pwHash);
-    localStorage.setItem('loginTime', Date.now().toString());
-    localStorage.setItem('lastActivity', Date.now().toString());
-    localStorage.setItem('deviceInfo', JSON.stringify(getDeviceInfo()));
-
-    console.log("Session data stored. Role:", normalizedRole, "Full Name:", user.FullName);
-}
-
-// --------------------------
 // Clear Session Data
 // --------------------------
 function clearSessionData() {
@@ -1241,19 +1246,16 @@ function debounce(func, wait) {
 // --------------------------
 async function fetchJSON(url, data, signal) {
     try {
-        // Convert to URL parameters for GET request (no CORS preflight)
-        const params = new URLSearchParams();
+        const formData = new FormData();
         for (const key in data) {
             if (data[key] !== undefined && data[key] !== null) {
-                params.append(key, data[key]);
+                formData.append(key, data[key]);
             }
         }
         
-        const fullUrl = url + '?' + params.toString();
-        console.log("Fetching URL:", fullUrl.substring(0, 200) + "...");
-        
-        const response = await fetch(fullUrl, {
-            method: "GET",
+        const response = await fetch(url, {
+            method: "POST",  // Changed from GET to POST
+            body: formData,
             signal: signal || null
         });
         
@@ -1262,12 +1264,11 @@ async function fetchJSON(url, data, signal) {
         }
         
         const text = await response.text();
-        console.log("Response text:", text.substring(0, 200) + "...");
         
         try {
             return JSON.parse(text);
         } catch (e) {
-            console.error("Failed to parse JSON:", e);
+            console.error("Failed to parse JSON:", text.substring(0, 200));
             return { success: false, message: "Invalid server response" };
         }
     } catch (error) {
@@ -1295,44 +1296,28 @@ function showError(message) {
 async function testAPIConnection() {
     console.log("Testing API connection...");
     try {
-        // Test with GET request
-        const testUrl = API_URL + "?action=test&t=" + Date.now();
-        console.log("Testing URL:", testUrl);
+        const API_URL = "https://script.google.com/macros/s/AKfycbxdAGmjmDECdLxCsXCvnnnLktsGXLpUKrrM7t_ZZ9aEwiJ_mB0k-CVF57khbAqU2hlX2w/exec";
+        
+        const formData = new FormData();
+        formData.append('action', 'test');
         
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10000);
+        const timeoutId = window.setTimeout(() => controller.abort(), 10000);
         
-        const response = await fetch(testUrl, { 
-            method: "GET",
+        const response = await fetch(API_URL, { 
+            method: "POST",
+            body: formData,
             signal: controller.signal 
         });
-        clearTimeout(timeoutId);
         
-        const text = await response.text();
-        console.log("API test response:", text);
+        window.clearTimeout(timeoutId);
+        const data = await response.json();
         
-        try {
-            const data = JSON.parse(text);
-            if (data.success) {
-                console.log("✓ API connection successful");
-                const statusText = document.getElementById("statusText");
-                if (statusText) {
-                    statusText.innerText += " (API connected)";
-                }
-            } else {
-                console.log("✗ API returned error:", data.message);
-            }
-        } catch (e) {
-            console.log("✗ API returned non-JSON response:", text);
-        }
+        console.log("✓ API connection successful");
+        return data;
         
-        return text;
     } catch (error) {
         console.error("API test failed:", error);
-        const statusText = document.getElementById("statusText");
-        if (statusText) {
-            statusText.innerText += " (API disconnected)";
-        }
         return null;
     }
 }
